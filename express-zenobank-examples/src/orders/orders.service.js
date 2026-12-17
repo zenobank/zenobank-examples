@@ -18,8 +18,12 @@ async function createOrder(dto) {
   return ordersStore.update(order.id, { checkoutUrl: checkout.checkoutUrl });
 }
 
+function findOrder(id) {
+  return ordersStore.findById(id);
+}
+
 function getOrder(id) {
-  const order = ordersStore.findById(id);
+  const order = findOrder(id);
   if (!order) throw new HttpError(404, 'Order not found');
   return order;
 }
@@ -41,4 +45,4 @@ function markCancelled(id) {
   return order;
 }
 
-module.exports = { createOrder, getOrder, markPaid, markCancelled };
+module.exports = { createOrder, findOrder, getOrder, markPaid, markCancelled };

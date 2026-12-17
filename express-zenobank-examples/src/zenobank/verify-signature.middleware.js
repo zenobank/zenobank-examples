@@ -8,7 +8,7 @@ const rawJson = express.raw({ type: 'application/json' });
 
 function verifySignature(req, _res, next) {
   try {
-    zenoBank.webhooks.verify({
+    req.event = zenoBank.webhooks.verify({
       secret: env.ZENOBANK_WEBHOOK_SECRET,
       rawBody: req.body,
       headers: req.headers,
@@ -18,7 +18,6 @@ function verifySignature(req, _res, next) {
     return next(new HttpError(401, `Invalid webhook signature: ${err.message}`));
   }
   logger.info('signature verified');
-  req.event = JSON.parse(req.body.toString('utf8'));
   next();
 }
 

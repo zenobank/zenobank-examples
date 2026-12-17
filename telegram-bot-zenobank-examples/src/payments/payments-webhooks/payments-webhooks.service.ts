@@ -5,7 +5,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { SubscriptionsService } from "../../subscriptions/subscriptions.service";
 import { BotService } from "../../bot/bot.service";
 import { env } from "../../lib/env";
-import { isCheckoutCompleted } from "./payments.utils";
+import { isPaidInFull } from "./payments.utils";
 
 @Injectable()
 export class PaymentsWebhooksService {
@@ -27,39 +27,36 @@ export class PaymentsWebhooksService {
       return;
     }
 
-    if (isCheckoutCompleted(payment)) {
-      this.logger.log(`Payment ${webhook.data.id} already completed, skipping`);
-      return;
-    }
-
     if (webhook.type === "checkout.expired") {
       await this.handleCheckoutExpired(payment);
       return;
     }
 
     if (webhook.type === "checkout.completed") {
+      if (!isPaidInFull(webhook.data, payment)) {
+        this.logger.warn(
+          `Checkout ${webhook.data.id} does not match payment ${payment.id}, skipping`
+        );
+        return;
+      }
       await this.handleCheckoutCompleted(payment);
       return;
     }
   }
 
   private async handleCheckoutExpired(payment: Payment) {
-    await this.db.payment.update({
-      where: { id: payment.id },
+    await this.db.payment.updateMany({
+      where: { id: payment.id, status: PaymentStatus.PENDING },
       data: { status: PaymentStatus.CANCELLED },
     });
   }
 
   private async handleCheckoutCompleted(payment: Payment) {
-    await this.db.payment.update({
-      where: { id: payment.id },
-      data: { status: PaymentStatus.COMPLETED },
-    });
-
-    const extended = await this.subscriptionsService.extendSubscription(
-      payment.subscriptionId,
-      payment.plan
-    );
+    const extended = await this.completePaymentOnce(payment);
+    if (!extended) {
+      this.logger.log(`Payment ${payment.id} already completed, skipping`);
+      return;
+    }
     const telegramId = Number(extended.user.telegramId);
 
     try {
@@ -91,5 +88,21 @@ export class PaymentsWebhooksService {
         }`
       );
     }
+  }
+
+  // Webhooks can be delivered more than once, even concurrently: only the delivery
+  // that moves the payment out of PENDING extends the subscription.
+  private async completePaymentOnce(payment: Payment) {
+    const { count } = await this.db.payment.updateMany({
+      where: { id: payment.id, status: PaymentStatus.PENDING },
+      data: { status: PaymentStatus.COMPLETED },
+    });
+    if (count === 0) return null;
+
+    const extended = await this.subscriptionsService.extendSubscription(
+      payment.subscriptionId,
+      payment.plan
+    );
+    return extended;
   }
 }

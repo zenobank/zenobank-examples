@@ -1,14 +1,15 @@
 import type { WebhookEvent } from "@zenobank/sdk";
 import { env } from "./env.ts";
 import { zenoBank } from "./zenobank.ts";
-import { findOrder, updateOrder } from "./orders-store.ts";
+import { findOrder, updateOrder, type Order } from "./orders-store.ts";
 import { json } from "./http.ts";
 
 export async function handleWebhook(req: Request): Promise<Response> {
   const rawBody = await req.text();
 
+  let event: WebhookEvent;
   try {
-    zenoBank.webhooks.verify({
+    event = zenoBank.webhooks.verify({
       secret: env.ZENOBANK_WEBHOOK_SECRET,
       rawBody,
       headers: Object.fromEntries(req.headers.entries()),
@@ -18,16 +19,20 @@ export async function handleWebhook(req: Request): Promise<Response> {
     return json({ message: "Invalid webhook signature" }, 401);
   }
 
-  const event: WebhookEvent = JSON.parse(rawBody);
   console.log(`[webhook] received ${event.type} for order ${event.data.orderId}`);
 
+  // Always answer 200 once the signature is valid: any other status makes Zeno Bank retry for hours.
   const order = findOrder(event.data.orderId);
-  if (!order) {
-    console.warn(`[webhook] order ${event.data.orderId} not found`);
-    return json({ message: "Order not found" }, 404);
+  if (!order || order.status !== "PENDING") {
+    console.log(`[webhook] order ${event.data.orderId} is not pending, skipping`);
+    return json({ received: true });
   }
 
   if (event.type === "checkout.completed") {
+    if (!isPaidInFull(event.data, order)) {
+      console.warn(`[webhook] checkout ${event.data.id} does not match order ${order.id}`);
+      return json({ received: true });
+    }
     updateOrder(order.id, { status: "PAID", paidAt: new Date() });
     console.log(`[webhook] order ${order.id} marked PAID`);
   } else if (event.type === "checkout.expired") {
@@ -38,4 +43,14 @@ export async function handleWebhook(req: Request): Promise<Response> {
   }
 
   return json({ received: true });
+}
+
+// Never trust the event alone: the checkout must match the order, and be fully paid.
+function isPaidInFull(checkout: WebhookEvent["data"], order: Order): boolean {
+  return (
+    checkout.status === "COMPLETED" &&
+    checkout.priceCurrency === order.currency &&
+    +checkout.priceAmount === +order.amount &&
+    +checkout.paidAmount >= +checkout.priceAmount
+  );
 }

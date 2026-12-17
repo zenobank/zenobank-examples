@@ -1,7 +1,7 @@
 import { Elysia, t } from "elysia";
 import { env } from "./env.ts";
 import { zenoBank } from "./zenobank.ts";
-import { createOrder, updateOrder, findOrder, toDto } from "./orders-store.ts";
+import { createOrder, updateOrder, findOrder, toDto, type Order } from "./orders-store.ts";
 import { WebhookEvent } from "@zenobank/sdk";
 
 const app = new Elysia()
@@ -62,8 +62,9 @@ const app = new Elysia()
     async ({ request, set }) => {
       const rawBody = await request.text();
 
+      let event: WebhookEvent;
       try {
-        zenoBank.webhooks.verify({
+        event = zenoBank.webhooks.verify({
           secret: env.ZENOBANK_WEBHOOK_SECRET,
           rawBody,
           headers: Object.fromEntries(request.headers.entries()),
@@ -74,14 +75,18 @@ const app = new Elysia()
         return { message: "Invalid webhook signature" };
       }
 
-      const event: WebhookEvent = JSON.parse(rawBody);
+      // Always answer 200 once the signature is valid: any other status makes Zeno Bank retry for hours.
       const order = findOrder(event.data.orderId);
-      if (!order) {
-        set.status = 404;
-        return { message: "Order not found" };
+      if (!order || order.status !== "PENDING") {
+        console.log(`Order ${event.data.orderId} is not pending, skipping`);
+        return { received: true };
       }
 
       if (event.type === "checkout.completed") {
+        if (!isPaidInFull(event.data, order)) {
+          console.warn(`Checkout ${event.data.id} does not match order ${order.id}`);
+          return { received: true };
+        }
         updateOrder(order.id, { status: "PAID", paidAt: new Date() });
       } else if (event.type === "checkout.expired") {
         updateOrder(order.id, { status: "CANCELLED" });
@@ -96,3 +101,13 @@ const app = new Elysia()
   .listen(Number(env.PORT));
 
 console.log(`Server running on port ${app.server?.port}`);
+
+// Never trust the event alone: the checkout must match the order, and be fully paid.
+function isPaidInFull(checkout: WebhookEvent["data"], order: Order): boolean {
+  return (
+    checkout.status === "COMPLETED" &&
+    checkout.priceCurrency === order.currency &&
+    +checkout.priceAmount === +order.amount &&
+    +checkout.paidAmount >= +checkout.priceAmount
+  );
+}

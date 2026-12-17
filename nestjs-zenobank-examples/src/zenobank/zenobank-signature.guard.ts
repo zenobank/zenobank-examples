@@ -28,7 +28,8 @@ export class ZenoBankSignatureGuard implements CanActivate {
     }
 
     try {
-      this.zenoBank.webhooks.verify({
+      // Downstream code reads req.body, so make it the verified event.
+      req.body = this.zenoBank.webhooks.verify({
         secret: env.ZENOBANK_WEBHOOK_SECRET,
         rawBody: req.rawBody,
         headers: req.headers,

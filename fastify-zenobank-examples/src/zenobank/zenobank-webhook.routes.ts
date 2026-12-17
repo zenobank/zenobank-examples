@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { WebhookEvent } from '@zenobank/sdk';
 import { env } from '../env.js';
 import { zenoBank } from './zenobank.client.js';
-import { getOrder, updateOrder } from '../orders/orders.store.js';
+import { getOrder, updateOrder, type Order } from '../orders/orders.store.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -34,8 +34,9 @@ export const zenoBankWebhookRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(401).send({ message: 'Missing raw body' });
     }
 
+    let event: WebhookEvent;
     try {
-      zenoBank.webhooks.verify({
+      event = zenoBank.webhooks.verify({
         secret: env.ZENOBANK_WEBHOOK_SECRET,
         rawBody: request.rawBody,
         headers: request.headers,
@@ -46,22 +47,29 @@ export const zenoBankWebhookRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.status(401).send({ message: 'Invalid webhook signature' });
     }
 
-    const event = request.body as WebhookEvent;
     request.log.info(
       { eventType: event.type, orderId: event.data.orderId },
       'Processing webhook event',
     );
 
+    // Always answer 200 once the signature is valid: any other status makes Zeno Bank retry for hours.
     const order = getOrder(event.data.orderId);
-    if (!order) {
-      request.log.warn(
+    if (!order || order.status !== 'PENDING') {
+      request.log.info(
         { orderId: event.data.orderId },
-        'Order not found for webhook',
+        'Order is not pending, skipping',
       );
-      return reply.status(404).send({ message: 'Order not found' });
+      return { received: true };
     }
 
     if (event.type === 'checkout.completed') {
+      if (!isPaidInFull(event.data, order)) {
+        request.log.warn(
+          { checkoutId: event.data.id, orderId: order.id },
+          'Checkout does not match order',
+        );
+        return { received: true };
+      }
       updateOrder(order.id, { status: 'PAID', paidAt: new Date() });
       request.log.info({ orderId: order.id }, 'Order marked as PAID');
     } else if (event.type === 'checkout.expired') {
@@ -77,3 +85,13 @@ export const zenoBankWebhookRoutes: FastifyPluginAsync = async (fastify) => {
     return { received: true };
   });
 };
+
+// Never trust the event alone: the checkout must match the order, and be fully paid.
+function isPaidInFull(checkout: WebhookEvent['data'], order: Order): boolean {
+  return (
+    checkout.status === 'COMPLETED' &&
+    checkout.priceCurrency === order.currency &&
+    +checkout.priceAmount === +order.amount &&
+    +checkout.paidAmount >= +checkout.priceAmount
+  );
+}
